@@ -32,10 +32,46 @@ jobs:
       - name: Criar projeto Android
         run: |
           npm init -y
-          npm install @capacitor/core@7 @capacitor/android@7
+          npm install @capacitor/core@7 @capacitor/android@7 @capacitor/local-notifications@7
           npm install -D @capacitor/cli@7
           npx cap init Toktons com.toktons.app --web-dir www
           npx cap add android
+
+      - name: Bloqueio de print e carregamento rápido
+        run: |
+          cat > android/app/src/main/java/com/toktons/app/MainActivity.java <<'JAVA'
+          package com.toktons.app;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle state) {
+              super.onCreate(state);
+              if (android.os.Build.VERSION.SDK_INT >= 33) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS", "android.permission.READ_MEDIA_IMAGES"}, 7);
+              } else {
+                requestPermissions(new String[]{"android.permission.READ_EXTERNAL_STORAGE"}, 7);
+              }
+              getBridge().getWebView().addJavascriptInterface(new Object() {
+                @JavascriptInterface
+                public void secure(boolean on) {
+                  runOnUiThread(() -> {
+                    if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                  });
+                }
+              }, "TkSecure");
+            }
+          }
+          JAVA
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          PUB=android/app/src/main/assets/public
+          URL=https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js
+          curl -fsSL "$URL" -o $PUB/supabase.js
+          sed -i "s#$URL#supabase.js#" $PUB/index.html
 
       - name: Compilar APK
         run: |
