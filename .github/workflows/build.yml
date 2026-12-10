@@ -41,7 +41,14 @@ jobs:
         run: |
           cat > android/app/src/main/java/com/toktons/app/MainActivity.java <<'JAVA'
           package com.toktons.app;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import com.getcapacitor.BridgeActivity;
@@ -64,10 +71,214 @@ jobs:
                   });
                 }
               }, "TkSecure");
+
+              getBridge().getWebView().addJavascriptInterface(new Object() {
+                @JavascriptInterface
+                public void start(String uid, String token) {
+                  SharedPreferences prefs = getSharedPreferences("tkbg", MODE_PRIVATE);
+                  prefs.edit().putString("uid", uid).putString("token", token).apply();
+                  Intent i = new Intent(MainActivity.this, TkNotifyService.class);
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                }
+                @JavascriptInterface
+                public void stop() {
+                  getSharedPreferences("tkbg", MODE_PRIVATE).edit().remove("uid").remove("token").apply();
+                  stopService(new Intent(MainActivity.this, TkNotifyService.class));
+                }
+              }, "TkBg");
+
+              try {
+                String pkg = getPackageName();
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(pkg)) {
+                  Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                  i.setData(Uri.parse("package:" + pkg));
+                  startActivity(i);
+                }
+              } catch (Exception e) { /* alguns aparelhos bloqueiam essa tela, segue sem ela */ }
             }
           }
           JAVA
-          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          cat > android/app/src/main/java/com/toktons/app/TkNotifyService.java <<'JAVA'
+          package com.toktons.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.IBinder;
+          import androidx.core.app.NotificationCompat;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class TkNotifyService extends Service {
+            private static final String SUPABASE_URL = "https://gayhznhkwacpuatgljtd.supabase.co";
+            private static final String SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdheWh6bmhrd2FjcHVhdGdsanRkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMyMTc1MjYsImV4cCI6MjEwODc5MzUyNn0.Qei_98_CRXyeIvPVCJAuf1HQcjYgvLiMNL8Ty5yEOK0";
+            private static final String CH_BG = "tk_bg";
+            private static final String CH_MSG = "tk_msg";
+            private volatile boolean running = false;
+            private Thread worker;
+
+            @Override
+            public void onCreate() {
+              super.onCreate();
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel bg = new NotificationChannel(CH_BG, "Toktons em segundo plano", NotificationManager.IMPORTANCE_MIN);
+                bg.setShowBadge(false);
+                nm.createNotificationChannel(bg);
+                NotificationChannel msg = new NotificationChannel(CH_MSG, "Novas mensagens", NotificationManager.IMPORTANCE_HIGH);
+                nm.createNotificationChannel(msg);
+              }
+            }
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              Notification n = new NotificationCompat.Builder(this, CH_BG)
+                .setContentTitle("Toktons")
+                .setContentText("Avisando quando chegar mensagem nova")
+                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setOngoing(true)
+                .build();
+              startForeground(9001, n);
+              if (!running) {
+                running = true;
+                worker = new Thread(this::loop);
+                worker.setDaemon(true);
+                worker.start();
+              }
+              return START_STICKY;
+            }
+
+            private void loop() {
+              while (running) {
+                try { checkOnce(); } catch (Exception e) { /* tenta de novo no próximo ciclo */ }
+                try { Thread.sleep(20000); } catch (InterruptedException e) { break; }
+              }
+            }
+
+            private void checkOnce() throws Exception {
+              SharedPreferences prefs = getSharedPreferences("tkbg", MODE_PRIVATE);
+              String uid = prefs.getString("uid", null);
+              String token = prefs.getString("token", null);
+              if (uid == null || token == null) return;
+              long lastCheck = prefs.getLong("last_check_" + uid, System.currentTimeMillis() - 60000);
+
+              JSONArray convs = get("/rest/v1/tk_dm_conversations?select=id,user1_id,user2_id&or=(user1_id.eq." + uid + ",user2_id.eq." + uid + ")", token);
+              if (convs == null || convs.length() == 0) return;
+              StringBuilder ids = new StringBuilder();
+              for (int i = 0; i < convs.length(); i++) {
+                if (i > 0) ids.append(",");
+                ids.append(convs.getJSONObject(i).getString("id"));
+              }
+
+              String since = isoFromMillis(lastCheck);
+              String path = "/rest/v1/tk_dm_messages?select=id,conversation_id,sender_id,content,is_photo,created_at"
+                + "&conversation_id=in.(" + ids + ")"
+                + "&sender_id=neq." + uid
+                + "&created_at=gt." + URLEncoder.encode(since, "UTF-8")
+                + "&order=created_at.asc&limit=30";
+              JSONArray msgs = get(path, token);
+              if (msgs == null) return;
+              long newestMillis = lastCheck;
+              for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                String senderId = m.getString("sender_id");
+                String body = m.optBoolean("is_photo", false) ? "Enviou uma foto" : m.optString("content", "Nova mensagem");
+                String name = senderName(senderId, token);
+                notify(name, body);
+                long t = parseIso(m.getString("created_at"));
+                if (t > newestMillis) newestMillis = t;
+              }
+              if (newestMillis > lastCheck) {
+                prefs.edit().putLong("last_check_" + uid, newestMillis).apply();
+              }
+            }
+
+            private String senderName(String uid, String token) {
+              try {
+                JSONArray arr = get("/rest/v1/tk_profiles?select=username,display_name&id=eq." + uid, token);
+                if (arr != null && arr.length() > 0) {
+                  JSONObject p = arr.getJSONObject(0);
+                  String dn = p.optString("display_name", "");
+                  if (!dn.isEmpty()) return dn;
+                  return p.optString("username", "Toktons");
+                }
+              } catch (Exception e) { /* usa o nome padrão */ }
+              return "Toktons";
+            }
+
+            private JSONArray get(String path, String token) throws Exception {
+              URL url = new URL(SUPABASE_URL + path);
+              HttpURLConnection c = (HttpURLConnection) url.openConnection();
+              c.setRequestMethod("GET");
+              c.setRequestProperty("apikey", SUPABASE_KEY);
+              c.setRequestProperty("Authorization", "Bearer " + token);
+              c.setConnectTimeout(15000);
+              c.setReadTimeout(15000);
+              int code = c.getResponseCode();
+              BufferedReader r = new BufferedReader(new InputStreamReader(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream()));
+              StringBuilder sb = new StringBuilder();
+              String line;
+              while ((line = r.readLine()) != null) sb.append(line);
+              r.close();
+              if (code < 200 || code >= 300) return null;
+              return new JSONArray(sb.toString());
+            }
+
+            private void notify(String title, String body) {
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+              PendingIntent pi = PendingIntent.getActivity(this, 0, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+              Notification n = new NotificationCompat.Builder(this, CH_MSG)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+              nm.notify((int) System.currentTimeMillis(), n);
+            }
+
+            private String isoFromMillis(long millis) {
+              java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US);
+              f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+              return f.format(new java.util.Date(millis));
+            }
+
+            private long parseIso(String iso) {
+              try {
+                java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US);
+                f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                String s = iso.length() > 19 ? iso.substring(0, 19) : iso;
+                return f.parse(s).getTime();
+              } catch (Exception e) { return System.currentTimeMillis(); }
+            }
+
+            @Override
+            public void onDestroy() {
+              running = false;
+              if (worker != null) worker.interrupt();
+              super.onDestroy();
+            }
+
+            @Override
+            public IBinder onBind(Intent intent) { return null; }
+          }
+          JAVA
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          sed -i 's#</application>#<service android:name=".TkNotifyService" android:foregroundServiceType="dataSync" android:exported="false"/></application>#' android/app/src/main/AndroidManifest.xml
           PUB=android/app/src/main/assets/public
           URL=https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js
           curl -fsSL "$URL" -o $PUB/supabase.js
