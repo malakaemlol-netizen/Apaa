@@ -28,6 +28,7 @@ jobs:
             cp index.html dog.png www/
           fi
           test -f www/index.html
+          if [ -d www/androidres ]; then mv www/androidres /tmp/androidres; fi
 
       - name: Criar projeto Android
         run: |
@@ -36,6 +37,7 @@ jobs:
           npm install -D @capacitor/cli@7
           npx cap init Toktons com.toktons.app --web-dir www
           npx cap add android
+          if [ -d /tmp/androidres ]; then cp -r /tmp/androidres/. android/app/src/main/res/; fi
 
       - name: Bloqueio de print e carregamento rápido
         run: |
