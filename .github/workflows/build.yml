@@ -286,6 +286,31 @@ jobs:
           curl -fsSL "$URL" -o $PUB/supabase.js
           sed -i "s#$URL#supabase.js#" $PUB/index.html
 
+      - name: Abrir direto, sem logo, e subir a versão
+        run: |
+          python3 - <<'PY'
+          import re
+          p='android/app/src/main/res/values/styles.xml'
+          s=open(p).read()
+          novo=('<style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">'
+                '<item name="windowSplashScreenBackground">@color/tk_fundo</item>'
+                '<item name="windowSplashScreenAnimatedIcon">@android:color/transparent</item>'
+                '<item name="android:windowBackground">@color/tk_fundo</item></style>')
+          s,n=re.subn(r'<style name="AppTheme.NoActionBarLaunch".*?</style>',novo,s,flags=re.S)
+          assert n==1
+          s=s.replace('</resources>','<color name="tk_fundo">#F5F7FB</color></resources>')
+          open(p,'w').write(s)
+          import os
+          os.makedirs('android/app/src/main/res/values-night',exist_ok=True)
+          open('android/app/src/main/res/values-night/tk_fundo.xml','w').write('<resources><color name="tk_fundo">#0B1220</color></resources>')
+          g='android/app/build.gradle'
+          s=open(g).read()
+          s,a=re.subn(r'versionCode \d+','versionCode ${{ github.run_number }} + 1',s)
+          s,b=re.subn(r'versionName "[^"]*"','versionName "1.1"',s)
+          assert a==1 and b==1
+          open(g,'w').write(s)
+          PY
+
       - name: Compilar APK
         run: |
           cd android
