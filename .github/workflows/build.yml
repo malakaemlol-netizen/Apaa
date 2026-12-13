@@ -306,7 +306,7 @@ jobs:
           g='android/app/build.gradle'
           s=open(g).read()
           s,a=re.subn(r'versionCode \d+','versionCode ${{ github.run_number }} + 1',s)
-          s,b=re.subn(r'versionName "[^"]*"','versionName "1.1"',s)
+          s,b=re.subn(r'versionName "[^"]*"','versionName "1.2"',s)
           assert a==1 and b==1
           open(g,'w').write(s)
           PY
