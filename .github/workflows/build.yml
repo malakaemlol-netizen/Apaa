@@ -60,9 +60,11 @@ jobs:
             public void onCreate(Bundle state) {
               super.onCreate(state);
               if (android.os.Build.VERSION.SDK_INT >= 33) {
-                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS", "android.permission.READ_MEDIA_IMAGES"}, 7);
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS", "android.permission.READ_MEDIA_IMAGES",
+                  "android.permission.RECORD_AUDIO", "android.permission.CAMERA"}, 7);
               } else {
-                requestPermissions(new String[]{"android.permission.READ_EXTERNAL_STORAGE"}, 7);
+                requestPermissions(new String[]{"android.permission.READ_EXTERNAL_STORAGE",
+                  "android.permission.RECORD_AUDIO", "android.permission.CAMERA"}, 7);
               }
               getBridge().getWebView().addJavascriptInterface(new Object() {
                 @JavascriptInterface
@@ -89,6 +91,32 @@ jobs:
                 }
               }, "TkBg");
 
+              // permite que o WebView use microfone/câmera (chamadas de voz/vídeo) só quando
+              // a permissão correspondente do Android já foi concedida pelo usuário
+              final android.webkit.WebView webView = getBridge().getWebView();
+              final android.webkit.WebChromeClient existingClient = webView.getWebChromeClient();
+              webView.setWebChromeClient(new android.webkit.WebChromeClient() {
+                @Override
+                public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                  runOnUiThread(() -> {
+                    java.util.List<String> granted = new java.util.ArrayList<>();
+                    for (String res : request.getResources()) {
+                      boolean micOk = android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                        && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                      boolean camOk = android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                        && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                      if (micOk || camOk) granted.add(res);
+                    }
+                    if (!granted.isEmpty()) request.grant(granted.toArray(new String[0]));
+                    else request.deny();
+                  });
+                }
+                @Override
+                public boolean onShowFileChooser(android.webkit.WebView wv, android.webkit.ValueCallback<android.net.Uri[]> cb, FileChooserParams params) {
+                  return existingClient != null && existingClient.onShowFileChooser(wv, cb, params);
+                }
+              });
+
               try {
                 String pkg = getPackageName();
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -98,6 +126,27 @@ jobs:
                   startActivity(i);
                 }
               } catch (Exception e) { /* alguns aparelhos bloqueiam essa tela, segue sem ela */ }
+
+              handleCallIntent(getIntent());
+            }
+
+            @Override
+            public void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              handleCallIntent(intent);
+            }
+
+            // quando o app é aberto pelo botão "Aceitar" da notificação de chamada (app em
+            // segundo plano ou fechado), avisa o JavaScript para entrar na chamada certa
+            private void handleCallIntent(Intent intent) {
+              if (intent == null) return;
+              final String callId = intent.getStringExtra("tk_accept_call_id");
+              if (callId == null) return;
+              final android.webkit.WebView wv = getBridge().getWebView();
+              final String js = "window.TkCallBridge && window.TkCallBridge.acceptIncoming(" + org.json.JSONObject.quote(callId) + ");";
+              wv.postDelayed(() -> wv.evaluateJavascript(js, null), 1500);
+              wv.postDelayed(() -> wv.evaluateJavascript(js, null), 4000);
             }
           }
           JAVA
@@ -128,8 +177,11 @@ jobs:
             private static final String SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdheWh6bmhrd2FjcHVhdGdsanRkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMyMTc1MjYsImV4cCI6MjEwODc5MzUyNn0.Qei_98_CRXyeIvPVCJAuf1HQcjYgvLiMNL8Ty5yEOK0";
             private static final String CH_BG = "tk_bg";
             private static final String CH_MSG = "tk_msg";
+            private static final String CH_CALL = "tk_call";
+            private static final int CALL_NOTIF_ID = 9002;
             private volatile boolean running = false;
             private Thread worker;
+            private String notifiedCallId = null;
 
             @Override
             public void onCreate() {
@@ -141,6 +193,17 @@ jobs:
                 nm.createNotificationChannel(bg);
                 NotificationChannel msg = new NotificationChannel(CH_MSG, "Novas mensagens", NotificationManager.IMPORTANCE_HIGH);
                 nm.createNotificationChannel(msg);
+                NotificationChannel call = new NotificationChannel(CH_CALL, "Chamadas", NotificationManager.IMPORTANCE_HIGH);
+                call.setDescription("Chamadas de voz e vídeo recebidas no Toktons");
+                android.net.Uri ringtone = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE);
+                android.media.AudioAttributes attrs = new android.media.AudioAttributes.Builder()
+                  .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                  .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                  .build();
+                call.setSound(ringtone, attrs);
+                call.enableVibration(true);
+                call.setVibrationPattern(new long[]{0, 500, 300, 500, 300, 500});
+                nm.createNotificationChannel(call);
               }
             }
 
@@ -165,8 +228,71 @@ jobs:
             private void loop() {
               while (running) {
                 try { checkOnce(); } catch (Exception e) { /* tenta de novo no próximo ciclo */ }
-                try { Thread.sleep(20000); } catch (InterruptedException e) { break; }
+                try { checkCallsOnce(); } catch (Exception e) { /* tenta de novo no próximo ciclo */ }
+                try { Thread.sleep(6000); } catch (InterruptedException e) { break; }
               }
+            }
+
+            // chamadas precisam de um ciclo mais curto que o de mensagens para tocar a tempo;
+            // só olha chamadas em "ringing" criadas nos últimos ~20s para não reabrir chamada velha
+            private void checkCallsOnce() throws Exception {
+              SharedPreferences prefs = getSharedPreferences("tkbg", MODE_PRIVATE);
+              String uid = prefs.getString("uid", null);
+              String token = prefs.getString("token", null);
+              if (uid == null || token == null) return;
+
+              String since = isoFromMillis(System.currentTimeMillis() - 20000);
+              String path = "/rest/v1/tk_calls?select=id,caller_id,type,status&callee_id=eq." + uid
+                + "&status=eq.ringing&created_at=gt." + URLEncoder.encode(since, "UTF-8")
+                + "&order=created_at.desc&limit=1";
+              JSONArray calls = get(path, token);
+              if (calls != null && calls.length() > 0) {
+                JSONObject c = calls.getJSONObject(0);
+                String callId = c.getString("id");
+                if (!callId.equals(notifiedCallId)) {
+                  String callerName = senderName(c.getString("caller_id"), token);
+                  boolean isVideo = "video".equals(c.optString("type", "audio"));
+                  showCallNotification(callId, callerName, isVideo);
+                  notifiedCallId = callId;
+                }
+              } else if (notifiedCallId != null) {
+                cancelCallNotification();
+                notifiedCallId = null;
+              }
+            }
+
+            private void showCallNotification(String callId, String name, boolean isVideo) {
+              Intent acceptIntent = new Intent(this, MainActivity.class);
+              acceptIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+              acceptIntent.putExtra("tk_accept_call_id", callId);
+              PendingIntent acceptPi = PendingIntent.getActivity(this, callId.hashCode(), acceptIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+
+              Intent declineIntent = new Intent(this, TkCallActionReceiver.class);
+              declineIntent.putExtra("tk_call_id", callId);
+              PendingIntent declinePi = PendingIntent.getBroadcast(this, callId.hashCode() + 1, declineIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+
+              Notification n = new NotificationCompat.Builder(this, CH_CALL)
+                .setContentTitle(name)
+                .setContentText(isVideo ? "Chamada de vídeo" : "Chamada de voz")
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setFullScreenIntent(acceptPi, true)
+                .addAction(0, "Recusar", declinePi)
+                .addAction(0, "Aceitar", acceptPi)
+                .setContentIntent(acceptPi)
+                .build();
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              nm.notify(CALL_NOTIF_ID, n);
+            }
+
+            private void cancelCallNotification() {
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              nm.cancel(CALL_NOTIF_ID);
             }
 
             private void checkOnce() throws Exception {
@@ -279,8 +405,78 @@ jobs:
             public IBinder onBind(Intent intent) { return null; }
           }
           JAVA
-          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/></manifest>#' android/app/src/main/AndroidManifest.xml
-          sed -i 's#</application>#<service android:name=".TkNotifyService" android:foregroundServiceType="dataSync" android:exported="false"/></application>#' android/app/src/main/AndroidManifest.xml
+          cat > android/app/src/main/java/com/toktons/app/TkCallActionReceiver.java <<'JAVA'
+          package com.toktons.app;
+
+          import android.app.NotificationManager;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONObject;
+
+          // recusa uma chamada direto pelo botão da notificação, sem precisar abrir o app.
+          // chama a função tk_decline_call (RPC) com o token já guardado pelo TkBg,
+          // então as mesmas regras de permissão/segurança do banco continuam valendo.
+          public class TkCallActionReceiver extends BroadcastReceiver {
+            private static final String SUPABASE_URL = "https://gayhznhkwacpuatgljtd.supabase.co";
+            private static final String SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdheWh6bmhrd2FjcHVhdGdsanRkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMyMTc1MjYsImV4cCI6MjEwODc5MzUyNn0.Qei_98_CRXyeIvPVCJAuf1HQcjYgvLiMNL8Ty5yEOK0";
+
+            @Override
+            public void onReceive(Context context, Intent intent) {
+              final String callId = intent.getStringExtra("tk_call_id");
+              final Context appContext = context.getApplicationContext();
+              NotificationManager nm = (NotificationManager) appContext.getSystemService(Context.NOTIFICATION_SERVICE);
+              if (nm != null) nm.cancel(9002);
+              if (callId == null) return;
+
+              final PendingResult result = goAsync();
+              new Thread(() -> {
+                try {
+                  SharedPreferences prefs = appContext.getSharedPreferences("tkbg", Context.MODE_PRIVATE);
+                  String token = prefs.getString("token", null);
+                  if (token != null) declineCall(callId, token);
+                } catch (Exception e) { /* sem conexão: a pessoa vê a chamada perdida depois, sem travar nada */ }
+                finally { result.finish(); }
+              }).start();
+            }
+
+            private void declineCall(String callId, String token) throws Exception {
+              URL url = new URL(SUPABASE_URL + "/rest/v1/rpc/tk_decline_call");
+              HttpURLConnection c = (HttpURLConnection) url.openConnection();
+              c.setRequestMethod("POST");
+              c.setRequestProperty("apikey", SUPABASE_KEY);
+              c.setRequestProperty("Authorization", "Bearer " + token);
+              c.setRequestProperty("Content-Type", "application/json");
+              c.setConnectTimeout(10000);
+              c.setReadTimeout(10000);
+              c.setDoOutput(true);
+              JSONObject body = new JSONObject();
+              body.put("p_call_id", callId);
+              try (OutputStream os = c.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+              }
+              c.getResponseCode();
+              c.disconnect();
+            }
+          }
+          JAVA
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/><uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="android.permission.CAMERA"/><uses-permission android:name="android.permission.VIBRATE"/><uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/><uses-feature android:name="android.hardware.camera" android:required="false"/><uses-feature android:name="android.hardware.microphone" android:required="false"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          sed -i 's#</application>#<service android:name=".TkNotifyService" android:foregroundServiceType="dataSync" android:exported="false"/><receiver android:name=".TkCallActionReceiver" android:exported="false"/></application>#' android/app/src/main/AndroidManifest.xml
+          python3 - <<'PY'
+          import re
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          # a Activity principal precisa de singleTask para o onNewIntent funcionar
+          # quando o app é aberto pelo botão "Aceitar" com o app já rodando
+          s, n = re.subn(r'(<activity\s+[^>]*android:name="\.MainActivity")', r'\1 android:launchMode="singleTask"', s)
+          assert n == 1
+          open(p, 'w').write(s)
+          PY
           PUB=android/app/src/main/assets/public
           URL=https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js
           curl -fsSL "$URL" -o $PUB/supabase.js
@@ -306,7 +502,7 @@ jobs:
           g='android/app/build.gradle'
           s=open(g).read()
           s,a=re.subn(r'versionCode \d+','versionCode ${{ github.run_number }} + 1',s)
-          s,b=re.subn(r'versionName "[^"]*"','versionName "1.2"',s)
+          s,b=re.subn(r'versionName "[^"]*"','versionName "1.4"',s)
           assert a==1 and b==1
           open(g,'w').write(s)
           PY
