@@ -43,20 +43,9 @@ jobs:
                         'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+"). Verifique as permissões do app."); return; }')
           s = s.replace('catch(e){ toast("Não foi possível acessar o microfone."); declineCall(call); return; }',
                         'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+")."); declineCall(call); return; }')
-          # 3) limpa chamadas "fantasma" que deixam a pessoa como "já em outra chamada"
-          clean_fn = ("async function cleanStaleCalls(peerId, force){ try{ if(!state.user || (activeCall && !force)) return; const me = state.user.id; "
-                      "const act = ['ringing','accepted']; const old = new Date(Date.now()-45000).toISOString(); "
-                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('caller_id', me).in('status', act); "
-                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('callee_id', me).in('status', act).lt('created_at', old); "
-                      "if(peerId){ await sb.from('tk_calls').update({status:'cancelled'}).eq('caller_id', peerId).in('status', act).lt('created_at', old); "
-                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('callee_id', peerId).in('status', act).lt('created_at', old); } }catch(e){} }\n")
-          s = s.replace('async function startCall(peerId, type){', clean_fn + 'async function startCall(peerId, type){', 1)
-          s = s.replace('function startNotifications(){', 'function startNotifications(){ try{ cleanStaleCalls(); }catch(e){}', 1)
-          old_ins = 'const {data, error} = await sb.from("tk_calls").insert({conversation_id: call.convId, caller_id: state.user.id, callee_id: peerId, type:"audio"}).select().single();'
-          new_ins = ('const _ins = ()=>sb.from("tk_calls").insert({conversation_id: call.convId, caller_id: state.user.id, callee_id: peerId, type:"audio"}).select().single(); '
-                     'let {data, error} = await _ins(); '
-                     'if(error && /chamada/.test(error.message||"")){ await cleanStaleCalls(peerId, true); ({data, error} = await _ins()); }')
-          s = s.replace(old_ins, new_ins, 1)
+          # 3) [removido: a limpeza de chamadas "fantasma" (já em outra chamada) agora
+          #    está escrita direto no index.html, como cleanupStaleCalls(), em vez de
+          #    injetada aqui por este script — mais confiável e fácil de revisar]
           # 4) botão "Bloquear" duplicado ao entrar rápido na conversa
           s = s.replace('$("#view-dmchat .chatwrap")?.prepend(b);',
                         'document.querySelectorAll("#view-dmchat .chatwrap [data-blk]").forEach(x=>x.remove()); b.dataset.blk = "1"; $("#view-dmchat .chatwrap")?.prepend(b);', 1)
