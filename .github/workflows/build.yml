@@ -56,6 +56,9 @@ jobs:
           import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
+            private static final int REQ_MEDIA_ON_DEMAND = 42;
+            private android.webkit.PermissionRequest pendingWebRequest;
+
             @Override
             public void onCreate(Bundle state) {
               super.onCreate(state);
@@ -99,16 +102,32 @@ jobs:
                 @Override
                 public void onPermissionRequest(final android.webkit.PermissionRequest request) {
                   runOnUiThread(() -> {
-                    java.util.List<String> granted = new java.util.ArrayList<>();
+                    java.util.List<String> missing = new java.util.ArrayList<>();
+                    boolean wantsMic = false, wantsCam = false;
                     for (String res : request.getResources()) {
-                      boolean micOk = android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
-                        && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-                      boolean camOk = android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
-                        && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-                      if (micOk || camOk) granted.add(res);
+                      if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                        wantsMic = true;
+                        if (androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                          missing.add(android.Manifest.permission.RECORD_AUDIO);
+                      } else if (android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                        wantsCam = true;
+                        if (androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                          missing.add(android.Manifest.permission.CAMERA);
+                      }
                     }
-                    if (!granted.isEmpty()) request.grant(granted.toArray(new String[0]));
-                    else request.deny();
+                    if (missing.isEmpty()) {
+                      // já concedidas: libera direto o que foi pedido
+                      java.util.List<String> granted = new java.util.ArrayList<>();
+                      if (wantsMic) granted.add(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE);
+                      if (wantsCam) granted.add(android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+                      request.grant(granted.toArray(new String[0]));
+                    } else {
+                      // ainda não concedidas (ex: o pedido inicial ao abrir o app passou
+                      // despercebido): pede de novo agora, na hora da ligação, e só decide
+                      // o PermissionRequest quando o resultado chegar em onRequestPermissionsResult
+                      pendingWebRequest = request;
+                      androidx.core.app.ActivityCompat.requestPermissions(MainActivity.this, missing.toArray(new String[0]), REQ_MEDIA_ON_DEMAND);
+                    }
                   });
                 }
                 @Override
@@ -128,6 +147,24 @@ jobs:
               } catch (Exception e) { /* alguns aparelhos bloqueiam essa tela, segue sem ela */ }
 
               handleCallIntent(getIntent());
+            }
+
+            @Override
+            public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+              super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+              if (requestCode != REQ_MEDIA_ON_DEMAND || pendingWebRequest == null) return;
+              final android.webkit.PermissionRequest request = pendingWebRequest;
+              pendingWebRequest = null;
+              java.util.List<String> granted = new java.util.ArrayList<>();
+              for (String res : request.getResources()) {
+                boolean micOk = android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                  && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                boolean camOk = android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                  && androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                if (micOk || camOk) granted.add(res);
+              }
+              if (!granted.isEmpty()) request.grant(granted.toArray(new String[0]));
+              else request.deny();
             }
 
             @Override
