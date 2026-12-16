@@ -29,6 +29,22 @@ jobs:
           fi
           test -f www/index.html
           if [ -d www/androidres ]; then mv www/androidres /tmp/androidres; fi
+          python3 - <<'PY'
+          p = 'www/index.html'
+          s = open(p, encoding='utf-8').read()
+          # 1) microfone: restrições simples (mais compatível com o WebView) e sem depender de efeitos de áudio
+          old = 'return navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}, video:false});'
+          new = ('if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ const er = new Error("sem mediaDevices"); er.name = "SemMediaDevices"; throw er; } '
+                 'try{ return await navigator.mediaDevices.getUserMedia({audio:true, video:false}); } '
+                 'catch(e1){ return await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true}, video:false}); }')
+          s = s.replace(old, new)
+          # 2) o aviso passa a mostrar o tipo do erro, pra saber a causa real
+          s = s.replace('catch(e){ toast("Não foi possível acessar o microfone. Verifique as permissões do app."); return; }',
+                        'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+"). Verifique as permissões do app."); return; }')
+          s = s.replace('catch(e){ toast("Não foi possível acessar o microfone."); declineCall(call); return; }',
+                        'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+")."); declineCall(call); return; }')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
 
       - name: Criar projeto Android
         run: |
@@ -502,7 +518,7 @@ jobs:
             }
           }
           JAVA
-          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/><uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="android.permission.CAMERA"/><uses-permission android:name="android.permission.VIBRATE"/><uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/><uses-feature android:name="android.hardware.camera" android:required="false"/><uses-feature android:name="android.hardware.microphone" android:required="false"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/><uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="android.permission.CAMERA"/><uses-permission android:name="android.permission.VIBRATE"/><uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/><uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/><uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/><uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/><uses-feature android:name="android.hardware.camera" android:required="false"/><uses-feature android:name="android.hardware.microphone" android:required="false"/></manifest>#' android/app/src/main/AndroidManifest.xml
           sed -i 's#</application>#<service android:name=".TkNotifyService" android:foregroundServiceType="dataSync" android:exported="false"/><receiver android:name=".TkCallActionReceiver" android:exported="false"/></application>#' android/app/src/main/AndroidManifest.xml
           python3 - <<'PY'
           import re
