@@ -43,6 +43,33 @@ jobs:
                         'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+"). Verifique as permissões do app."); return; }')
           s = s.replace('catch(e){ toast("Não foi possível acessar o microfone."); declineCall(call); return; }',
                         'catch(e){ toast("Não foi possível acessar o microfone ("+((e&&e.name)||"erro")+")."); declineCall(call); return; }')
+          # 3) limpa chamadas "fantasma" que deixam a pessoa como "já em outra chamada"
+          clean_fn = ("async function cleanStaleCalls(peerId, force){ try{ if(!state.user || (activeCall && !force)) return; const me = state.user.id; "
+                      "const act = ['ringing','accepted']; const old = new Date(Date.now()-45000).toISOString(); "
+                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('caller_id', me).in('status', act); "
+                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('callee_id', me).in('status', act).lt('created_at', old); "
+                      "if(peerId){ await sb.from('tk_calls').update({status:'cancelled'}).eq('caller_id', peerId).in('status', act).lt('created_at', old); "
+                      "await sb.from('tk_calls').update({status:'cancelled'}).eq('callee_id', peerId).in('status', act).lt('created_at', old); } }catch(e){} }\n")
+          s = s.replace('async function startCall(peerId, type){', clean_fn + 'async function startCall(peerId, type){', 1)
+          s = s.replace('function startNotifications(){', 'function startNotifications(){ try{ cleanStaleCalls(); }catch(e){}', 1)
+          old_ins = 'const {data, error} = await sb.from("tk_calls").insert({conversation_id: call.convId, caller_id: state.user.id, callee_id: peerId, type:"audio"}).select().single();'
+          new_ins = ('const _ins = ()=>sb.from("tk_calls").insert({conversation_id: call.convId, caller_id: state.user.id, callee_id: peerId, type:"audio"}).select().single(); '
+                     'let {data, error} = await _ins(); '
+                     'if(error && /chamada/.test(error.message||"")){ await cleanStaleCalls(peerId, true); ({data, error} = await _ins()); }')
+          s = s.replace(old_ins, new_ins, 1)
+          # 4) botão "Bloquear" duplicado ao entrar rápido na conversa
+          s = s.replace('$("#view-dmchat .chatwrap")?.prepend(b);',
+                        'document.querySelectorAll("#view-dmchat .chatwrap [data-blk]").forEach(x=>x.remove()); b.dataset.blk = "1"; $("#view-dmchat .chatwrap")?.prepend(b);', 1)
+          i = s.find('async function enterDm('); j = s.find('async function addBlockButton(')
+          if i != -1 and j > i:
+              f = s[i:j]
+              f = f.replace('state.currentConvId = convId;', 'state.currentConvId = convId; const __tok = state.__enterTok = (state.__enterTok||0)+1;', 1)
+              f = f.replace('await addBlockButton(peerId);', 'await addBlockButton(peerId); if(state.__enterTok!==__tok) return;', 1)
+              f = f.replace('await loadDmMessages(convId);', 'await loadDmMessages(convId); if(state.__enterTok!==__tok) return;', 1)
+              s = s[:i] + f + s[j:]
+          # 5) notificação duplicada: com o serviço nativo ativo e app em segundo plano, só o serviço avisa
+          s = s.replace('if(ln) ln.schedule({notifications:[{id:Date.now()%2000000000, title, body}]}).catch(()=>{});',
+                        'if(ln && window.TkBg && document.hidden){} else if(ln) ln.schedule({notifications:[{id:Date.now()%2000000000, title, body}]}).catch(()=>{});', 1)
           open(p, 'w', encoding='utf-8').write(s)
           PY
 
@@ -73,6 +100,9 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
             private static final int REQ_MEDIA_ON_DEMAND = 42;
+            public static volatile boolean inForeground = false;
+            @Override protected void onResume() { super.onResume(); inForeground = true; }
+            @Override protected void onPause() { inForeground = false; super.onPause(); }
             private android.webkit.PermissionRequest pendingWebRequest;
 
             @Override
@@ -372,18 +402,25 @@ jobs:
               JSONArray msgs = get(path, token);
               if (msgs == null) return;
               long newestMillis = lastCheck;
+              java.util.Set<String> seen = new java.util.HashSet<>(prefs.getStringSet("seen_" + uid, new java.util.HashSet<String>()));
+              if (seen.size() > 200) seen.clear();
               for (int i = 0; i < msgs.length(); i++) {
                 JSONObject m = msgs.getJSONObject(i);
+                long t = parseIso(m.getString("created_at"));
+                if (t > newestMillis) newestMillis = t;
+                String mid = m.getString("id");
+                if (seen.contains(mid)) continue;
+                seen.add(mid);
+                // app aberto na tela: o próprio app já mostra a mensagem, não duplica aviso
+                if (MainActivity.inForeground) continue;
                 String senderId = m.getString("sender_id");
                 String body = m.optBoolean("is_photo", false) ? "Enviou uma foto" : m.optString("content", "Nova mensagem");
                 String name = senderName(senderId, token);
                 notify(name, body);
-                long t = parseIso(m.getString("created_at"));
-                if (t > newestMillis) newestMillis = t;
               }
-              if (newestMillis > lastCheck) {
-                prefs.edit().putLong("last_check_" + uid, newestMillis).apply();
-              }
+              SharedPreferences.Editor ed = prefs.edit().putStringSet("seen_" + uid, seen);
+              if (newestMillis > lastCheck) ed.putLong("last_check_" + uid, newestMillis + 1);
+              ed.apply();
             }
 
             private String senderName(String uid, String token) {
@@ -391,9 +428,11 @@ jobs:
                 JSONArray arr = get("/rest/v1/tk_profiles?select=username,display_name&id=eq." + uid, token);
                 if (arr != null && arr.length() > 0) {
                   JSONObject p = arr.getJSONObject(0);
-                  String dn = p.optString("display_name", "");
-                  if (!dn.isEmpty()) return dn;
-                  return p.optString("username", "Toktons");
+                  String dn = p.isNull("display_name") ? "" : p.optString("display_name", "").trim();
+                  if (!dn.isEmpty() && !"null".equals(dn)) return dn;
+                  String un = p.isNull("username") ? "" : p.optString("username", "").trim();
+                  if (!un.isEmpty() && !"null".equals(un)) return un;
+                  return "Toktons";
                 }
               } catch (Exception e) { /* usa o nome padrão */ }
               return "Toktons";
@@ -443,7 +482,15 @@ jobs:
                 java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US);
                 f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
                 String s = iso.length() > 19 ? iso.substring(0, 19) : iso;
-                return f.parse(s).getTime();
+                long base = f.parse(s).getTime();
+                long ms = 0;
+                if (iso.length() > 20 && iso.charAt(19) == '.') {
+                  StringBuilder d = new StringBuilder();
+                  for (int k = 20; k < iso.length() && Character.isDigit(iso.charAt(k)) && d.length() < 3; k++) d.append(iso.charAt(k));
+                  while (d.length() < 3) d.append('0');
+                  ms = Long.parseLong(d.toString());
+                }
+                return base + ms;
               } catch (Exception e) { return System.currentTimeMillis(); }
             }
 
