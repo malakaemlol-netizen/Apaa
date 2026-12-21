@@ -11,6 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Extrair projeto do zip
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y unzip
+          unzip -o conectado_video.zip -d .
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -21,15 +27,19 @@ jobs:
 
       - run: npx cap sync android
 
-      - name: Allow local network HTTP (Roku needs cleartext)
+      - name: Adicionar plugin nativo de servidor de video local
+        run: |
+          cp android-extra/LocalVideoServerPlugin.kt android/app/src/main/java/com/seuusuario/casttv/LocalVideoServerPlugin.kt
+          cp android-extra/MainActivity.java android/app/src/main/java/com/seuusuario/casttv/MainActivity.java
+
+      - name: Permitir HTTP na rede local (o Roku precisa de texto nao criptografado)
         run: |
           mkdir -p android/app/src/main/res/xml
           cp android-extra/network_security_config.xml android/app/src/main/res/xml/network_security_config.xml
           sed -i 's/<application/<application android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml\/network_security_config"/' android/app/src/main/AndroidManifest.xml
-          sed -i '0,/<manifest /s//<manifest xmlns:tools="http:\/\/schemas.android.com\/tools" /' android/app/src/main/AndroidManifest.xml
           sed -i '/<\/manifest>/i \    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"\/>' android/app/src/main/AndroidManifest.xml
 
-      - name: Add NanoHTTPD library (needed for local video server)
+      - name: Adicionar a biblioteca NanoHTTPD (necessaria para servidor de video local)
         run: |
           sed -i "/dependencies {/a\\    implementation 'org.nanohttpd:nanohttpd:2.3.1'" android/app/build.gradle
 
@@ -38,7 +48,7 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Build debug APK
+      - name: Criar APK de depuracao
         working-directory: android
         run: ./gradlew assembleDebug
 
