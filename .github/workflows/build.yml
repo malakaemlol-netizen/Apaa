@@ -29,7 +29,7 @@ jobs:
 
       - name: Adicionar plugin nativo de servidor de video local
         run: |
-          cp android-extra/LocalVideoServerPlugin.kt android/app/src/main/java/com/seuusuario/casttv/LocalVideoServerPlugin.kt
+          cp android-extra/LocalVideoServerPlugin.java android/app/src/main/java/com/seuusuario/casttv/LocalVideoServerPlugin.java
           cp android-extra/MainActivity.java android/app/src/main/java/com/seuusuario/casttv/MainActivity.java
 
       - name: Permitir HTTP na rede local (o Roku precisa de texto nao criptografado)
