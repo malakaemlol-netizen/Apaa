@@ -21,12 +21,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Find index.html anywhere in the repo
+      - name: Extract any zip files found in the repo
+        run: |
+          mkdir -p _extracted
+          while IFS= read -r -d '' z; do
+            echo "Descompactando: $z"
+            unzip -o -q "$z" -d _extracted || true
+          done < <(find . -maxdepth 5 -iname "*.zip" ! -path "./.git/*" -print0)
+
+      - name: Find index.html anywhere (incluindo dentro dos zips)
         id: find
         run: |
-          FOUND=$(find . -maxdepth 5 -iname "index.html" ! -path "./.git/*" | head -n 1)
+          FOUND=$(find . -maxdepth 6 -iname "index.html" ! -path "./.git/*" | head -n 1)
           if [ -z "$FOUND" ]; then
-            echo "::error::Nenhum index.html encontrado no repositório. Suba o app (troca-app.html renomeado para index.html, ou a pasta trokka-app inteira) na raiz ou em qualquer subpasta."
+            echo "::error::Nenhum index.html encontrado no repositorio, nem dentro de nenhum .zip enviado. Confira se o arquivo do app foi realmente enviado ao repositorio."
             exit 1
           fi
           echo "Encontrado em: $FOUND"
