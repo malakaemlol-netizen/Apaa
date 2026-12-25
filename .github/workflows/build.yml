@@ -21,13 +21,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate app file exists
-        run: test -f index.html
+      - name: Find index.html anywhere in the repo
+        id: find
+        run: |
+          FOUND=$(find . -maxdepth 5 -iname "index.html" ! -path "./.git/*" | head -n 1)
+          if [ -z "$FOUND" ]; then
+            echo "::error::Nenhum index.html encontrado no repositório. Suba o app (troca-app.html renomeado para index.html, ou a pasta trokka-app inteira) na raiz ou em qualquer subpasta."
+            exit 1
+          fi
+          echo "Encontrado em: $FOUND"
+          echo "path=$FOUND" >> "$GITHUB_OUTPUT"
 
       - name: Prepare site folder
         run: |
           mkdir -p _site
-          cp index.html _site/index.html
+          cp "${{ steps.find.outputs.path }}" _site/index.html
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
